@@ -28,27 +28,55 @@ class AuthControllerTest {
     }
 
     @Test
-    void register_shouldHashPasswordAndReturnToken() {
+    void register_shouldCreateUserAndHashPassword() {
         UserRepository users = mock(UserRepository.class);
-        when(users.findByUsername("admin")).thenReturn(Optional.empty());
+        when(users.findByUsername("dispatcher")).thenReturn(Optional.empty());
 
         BCryptPasswordEncoder encoder = new BCryptPasswordEncoder();
         JwtService jwtService = new JwtService("logifleet-jwt-secret-key-1234567890");
-        AuthController controller = new AuthController(users, encoder, jwtService);
+        AuthController controller = controller(users, encoder, jwtService);
 
-        ResponseEntity<?> response = controller.register(new AuthDtos.Credentials("admin", "Admin@123", "ADMIN"));
+        ResponseEntity<?> response = controller.register(
+                new AuthDtos.Credentials("dispatcher", "Dispatch@123", null));
 
         assertEquals(201, response.getStatusCode().value());
         AuthDtos.TokenResponse body = (AuthDtos.TokenResponse) response.getBody();
         assertNotNull(body);
-        assertEquals("admin", body.username());
-        assertEquals("ADMIN", body.role());
+        assertEquals("dispatcher", body.username());
+        assertEquals("USER", body.role());
         assertTrue(body.token().length() > 20);
 
         ArgumentCaptor<User> captor = ArgumentCaptor.forClass(User.class);
         verify(users).save(captor.capture());
         User saved = captor.getValue();
-        assertTrue(encoder.matches("Admin@123", saved.password));
+        assertTrue(encoder.matches("Dispatch@123", saved.password));
+        assertEquals("USER", saved.role);
+    }
+
+    @Test
+    void register_shouldRejectAdminRoleEscalation() {
+        UserRepository users = mock(UserRepository.class);
+        AuthController controller = controller(users, new BCryptPasswordEncoder(),
+                new JwtService("logifleet-jwt-secret-key-1234567890"));
+
+        ResponseEntity<?> response = controller.register(
+                new AuthDtos.Credentials("attacker", "Password@123", "ADMIN"));
+
+        assertEquals(400, response.getStatusCode().value());
+        verify(users, org.mockito.Mockito.never()).save(any(User.class));
+    }
+
+    @Test
+    void register_shouldRejectDispatcherRoleEscalation() {
+        UserRepository users = mock(UserRepository.class);
+        AuthController controller = controller(users, new BCryptPasswordEncoder(),
+                new JwtService("logifleet-jwt-secret-key-1234567890"));
+
+        ResponseEntity<?> response = controller.register(
+                new AuthDtos.Credentials("dispatcher", "Password@123", "DISPATCHER"));
+
+        assertEquals(400, response.getStatusCode().value());
+        verify(users, org.mockito.Mockito.never()).save(any(User.class));
     }
 
     @Test
@@ -61,13 +89,18 @@ class AuthControllerTest {
         stored.role = "ADMIN";
         when(users.findByUsername("admin")).thenReturn(Optional.of(stored));
 
-        AuthController controller = new AuthController(users, encoder, new JwtService("logifleet-jwt-secret-key-1234567890"));
+        AuthController controller = controller(users, encoder, new JwtService("logifleet-jwt-secret-key-1234567890"));
 
-        ResponseEntity<?> response = controller.login(new AuthDtos.Credentials("admin", "Admin@123", "ADMIN"));
+        ResponseEntity<?> response = controller.login(
+                new AuthDtos.Credentials("admin", "Admin@123", "ADMIN"));
 
         assertEquals(200, response.getStatusCode().value());
         AuthDtos.TokenResponse body = (AuthDtos.TokenResponse) response.getBody();
         assertNotNull(body);
         assertEquals("ADMIN", body.role());
+    }
+
+    private AuthController controller(UserRepository users, BCryptPasswordEncoder encoder, JwtService jwtService) {
+        return new AuthController(users, encoder, jwtService);
     }
 }

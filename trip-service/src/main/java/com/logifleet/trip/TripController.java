@@ -7,7 +7,9 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -19,7 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/trips")
-@PreAuthorize("hasAnyRole('ADMIN', 'DISPATCHER')")
+@PreAuthorize("hasAnyRole('ADMIN', 'DISPATCHER', 'USER', 'CUSTOMER')")
 public class TripController {
 
     final TripRepository r;
@@ -33,16 +35,30 @@ public class TripController {
     }
 
     @GetMapping
-    public List<Trip> all(@RequestParam(name = "vehicleId", required = false) Long vehicleId) {
+    public List<Trip> all(
+            @RequestParam(name = "vehicleId", required = false) Long vehicleId,
+            Authentication authentication
+    ) {
+        if (hasUserAccess(authentication)) {
+            return vehicleId == null
+                    ? r.findByRequestedBy(authentication.getName())
+                    : r.findByRequestedByAndVehicleId(authentication.getName(), vehicleId);
+        }
         return vehicleId == null ? r.findAll() : r.findByVehicleId(vehicleId);
     }
 
     @GetMapping("/{id}")
-    Trip one(@PathVariable("id") Long id) {
-        return r.findById(id).orElseThrow(() -> new NoSuchElementException("Trip not found"));
+    public Trip one(@PathVariable("id") Long id, Authentication authentication) {
+        Trip trip = findOne(id);
+        if (hasUserAccess(authentication)
+                && !authentication.getName().equals(trip.requestedBy)) {
+            throw new AccessDeniedException("Customers can only view their own trip requests");
+        }
+        return trip;
     }
 
     @PostMapping
+    @PreAuthorize("hasAnyRole('ADMIN', 'DISPATCHER')")
     public ResponseEntity<?> assign(@RequestBody Trip t) {
         if (t.vehicleId == null || t.driverId == null) {
             return ResponseEntity.badRequest().body("vehicleId and driverId are required");
@@ -58,6 +74,7 @@ public class TripController {
         }
 
         t.id = null;
+        t.requestedBy = null;
         t.tripStatus = "ASSIGNED";
         t.assignedAt = LocalDateTime.now();
 
@@ -67,9 +84,73 @@ public class TripController {
         return ResponseEntity.status(201).body(saved);
     }
 
+    @PostMapping("/request")
+    @PreAuthorize("hasAnyRole('USER', 'CUSTOMER')")
+    public ResponseEntity<?> request(
+            @RequestBody TripDtos.CreateRequest request,
+            Authentication authentication
+    ) {
+        if (request.vehicleId() == null
+                || request.origin() == null || request.origin().isBlank()
+                || request.destination() == null || request.destination().isBlank()) {
+            return ResponseEntity.badRequest().body("vehicleId, origin and destination are required");
+        }
+
+        Map<String, Object> vehicle = vehicles.get(request.vehicleId());
+        if (!"AVAILABLE".equalsIgnoreCase(String.valueOf(vehicle.get("status")))) {
+            return ResponseEntity.status(409).body("Vehicle is not available");
+        }
+        if (!Boolean.TRUE.equals(maintenance.clear(request.vehicleId()).get("clear"))) {
+            return ResponseEntity.status(409).body("Vehicle has open maintenance work orders");
+        }
+
+        Trip trip = new Trip();
+        trip.vehicleId = request.vehicleId();
+        trip.origin = request.origin().trim();
+        trip.destination = request.destination().trim();
+        trip.tripStatus = "REQUESTED";
+        trip.requestedBy = authentication.getName();
+
+        return ResponseEntity.status(201).body(r.save(trip));
+    }
+
+    @PatchMapping("/{id}/accept")
+    @PreAuthorize("hasAnyRole('ADMIN', 'DISPATCHER')")
+    public ResponseEntity<?> accept(
+            @PathVariable("id") Long id,
+            @RequestBody TripDtos.AcceptRequest request
+    ) {
+        if (request.driverId() == null || request.driverId().isBlank()) {
+            return ResponseEntity.badRequest().body("driverId is required");
+        }
+
+        Trip trip = findOne(id);
+        if (!"REQUESTED".equals(trip.tripStatus)) {
+            return ResponseEntity.status(409).body("Only requested trips can be accepted");
+        }
+
+        Map<String, Object> vehicle = vehicles.get(trip.vehicleId);
+        if (!"AVAILABLE".equalsIgnoreCase(String.valueOf(vehicle.get("status")))) {
+            return ResponseEntity.status(409).body("Vehicle is no longer available");
+        }
+        if (!Boolean.TRUE.equals(maintenance.clear(trip.vehicleId).get("clear"))) {
+            return ResponseEntity.status(409).body("Vehicle has open maintenance work orders");
+        }
+
+        trip.driverId = request.driverId().trim();
+        trip.tripStatus = "ASSIGNED";
+        trip.assignedAt = LocalDateTime.now();
+
+        Trip accepted = r.save(trip);
+        vehicles.status(trip.vehicleId, "ON_TRIP");
+        return ResponseEntity.ok(accepted);
+    }
+
     @PatchMapping("/{id}/status")
+    @PreAuthorize("hasAnyRole('ADMIN', 'DISPATCHER')")
     public Trip status(@PathVariable("id") Long id, @RequestParam("status") String status) {
-        Trip t = one(id);
+        Trip t = findOne(id);
+        String current = t.tripStatus;
         String next = status.toUpperCase();
 
         if (!Set.of("IN_PROGRESS", "COMPLETED", "CANCELLED").contains(next)) {
@@ -90,11 +171,25 @@ public class TripController {
             t.startedAt = LocalDateTime.now();
         }
 
-        if ("COMPLETED".equals(next) || "CANCELLED".equals(next)) {
+        if (("COMPLETED".equals(next) || "CANCELLED".equals(next))
+                && !"REQUESTED".equals(current)) {
             t.completedAt = LocalDateTime.now();
             vehicles.status(t.vehicleId, "AVAILABLE");
         }
 
         return r.save(t);
+    }
+
+    private Trip findOne(Long id) {
+        return r.findById(id).orElseThrow(() -> new NoSuchElementException("Trip not found"));
+    }
+
+    private boolean hasRole(Authentication authentication, String role) {
+        return authentication.getAuthorities().stream()
+                .anyMatch(authority -> authority.getAuthority().equals("ROLE_" + role));
+    }
+
+    private boolean hasUserAccess(Authentication authentication) {
+        return hasRole(authentication, "USER") || hasRole(authentication, "CUSTOMER");
     }
 }

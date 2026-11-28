@@ -49,7 +49,10 @@ public class SecurityConfig {
         return h
                 .csrf(c -> c.disable())
                 .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .authorizeHttpRequests(a -> a.requestMatchers("/auth/register", "/auth/login", "/error").permitAll().anyRequest().authenticated())
+                .authorizeHttpRequests(a -> a.requestMatchers(
+                                "/auth/register", "/auth/login", "/error")
+                        .permitAll()
+                        .anyRequest().authenticated())
                 .addFilterBefore(f, UsernamePasswordAuthenticationFilter.class)
                 .build();
     }
