@@ -29,6 +29,24 @@ Alternatively, install Docker Desktop with Docker Compose to run the containeriz
 
 ## Configure and run locally
 
+### Configure credentials and JWT signing key
+
+The database password and JWT signing key are not stored in application properties. Before starting services directly, set these variables in Windows **User** environment variables, then open new PowerShell terminals:
+
+- `DB_USERNAME`: MySQL account (defaults to `root`)
+- `DB_PASSWORD`: that account's password
+- `APP_JWT_SECRET`: a private random value of at least 32 characters; use exactly the same value for every service
+
+To generate a suitable signing key in PowerShell:
+
+```powershell
+$bytes = [byte[]]::new(48)
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+[Environment]::SetEnvironmentVariable("APP_JWT_SECRET", [Convert]::ToBase64String($bytes), "User")
+```
+
+Set `DB_USERNAME` and `DB_PASSWORD` in the same Windows environment-variable settings. Restart PowerShell/VS Code terminals after setting them. `DB_PASSWORD` and `APP_JWT_SECRET` are required; the applications will fail to start if they are missing. Never commit actual credentials or signing keys.
+
 ### 1. Create the database
 
 Create the database using MySQL Workbench or a MySQL command prompt:
@@ -37,7 +55,7 @@ Create the database using MySQL Workbench or a MySQL command prompt:
 CREATE DATABASE IF NOT EXISTS logifleet_db;
 ```
 
-The services create or update their tables at startup. Make sure the MySQL username and password configured in the four business-service `application.properties` files match your local MySQL account. Do not commit real credentials to source control.
+The services create or update their tables at startup. The configured `DB_USERNAME` and `DB_PASSWORD` must match your local MySQL account.
 
 ### 2. Build and test
 
@@ -95,15 +113,29 @@ Open a separate PowerShell terminal in the project root for each command. Start 
 
 Open [Eureka](http://localhost:8761) and confirm the services register. The Eureka Server itself does not register as a client. Use `http://localhost:8080` as the base URL for API calls.
 
-### Docker Compose alternative
+### Run the React frontend
 
-From the project root, run:
+The standalone React application is in the `frontend/` folder. In a separate PowerShell terminal from the project root, run:
 
 ```powershell
+Set-Location .\frontend
+npm install
+npm run dev
+```
+
+Open the Vite URL shown in the terminal (by default, `http://localhost:5173`). The sign-in and create-account pages call `/auth/login` and `/auth/register`; authenticated dashboards load the data allowed by the account's role. Vite proxies `/auth`, `/vehicles`, `/trips`, and `/maintenance` to the API Gateway at `http://localhost:8080` during development. Start Eureka, the Auth, Vehicle, Trip, and Maintenance services, and the API Gateway before testing the full flow. New accounts start with the `USER` role and can request trips; administrators can change roles from the dashboard. Login state is held in `sessionStorage`, so refreshes keep the user signed in and signing out or closing the tab clears the session. The development proxy is not used in production, so configure the production web server to route those paths to the API Gateway. To create a production build, run `npm run build` from `frontend/`.
+
+### Docker Compose alternative
+
+Before starting Compose, copy `.env.example` to `.env` and replace the MySQL root password and shared JWT signing key. The `.env` file is ignored by Git. From the project root, run:
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
 docker compose up --build
 ```
 
-This starts MySQL and the application containers. On shutdown, use `Ctrl+C`; to remove the containers while preserving the database volume, run `docker compose down`.
+This starts MySQL and the application containers, waiting for MySQL readiness before starting business services. On shutdown, use `Ctrl+C`; to remove the containers while preserving the database volume, run `docker compose down`.
 
 ## Postman walkthrough
 
@@ -117,13 +149,15 @@ Create an environment with these variables:
 |---|---|
 | `baseUrl` | `http://localhost:8080` |
 | `token` | *(leave empty)* |
+| `userToken` | *(leave empty)* |
+| `userId` | *(leave empty)* |
 | `vehicleId` | *(leave empty)* |
 | `tripId` | *(leave empty)* |
 | `maintenanceId` | *(leave empty)* |
 
-For JSON requests, set `Content-Type: application/json`. Use **Authorization → Bearer Token** for protected requests and set the token to `{{token}}`. Do not include the word `Bearer` in the token field; Postman adds it.
+For JSON requests, set `Content-Type: application/json`. For protected requests, open Postman's **Authorization** tab, set **Type** to `Bearer`, and set the token field to `{{token}}`. Do not include the word `Bearer` in the token field; Postman adds it.
 
-### 2. Register a demo user
+### 2. Register a user
 
 - Method: `POST`
 - URL: `{{baseUrl}}/auth/register`
@@ -131,22 +165,30 @@ For JSON requests, set `Content-Type: application/json`. Use **Authorization →
 
 ```json
 {
-  "username": "admin",
-  "password": "Admin@123",
-  "role": "ADMIN"
+  "username": "customer1",
+  "password": "Dispatch@123"
 }
 ```
 
-Expected response: `201 Created`, containing `token`, `username`, and `role`. In the **Tests** tab, save the token:
+Public registration creates only `USER` accounts. The `USER` role can view available vehicles and submit trip requests. Supplying a role other than `USER` is rejected with `400 Bad Request`. Expected response: `201 Created`, containing `token`, `username`, and `role`. In the **Tests** tab, save the token:
 
 ```javascript
 const body = pm.response.json();
-pm.environment.set("token", body.token);
+pm.environment.set("userToken", body.token);
 ```
 
 Registration returns `409 Conflict` if that username already exists. In that case, use the login request below.
 
-> This role is shown for a local classroom demonstration. Do not expose public self-registration with administrator role assignment in a deployed system.
+### Provision the initial administrator (database owner only)
+
+Register an account through the API first, then bootstrap the first administrator using a trusted MySQL Workbench/admin session:
+
+```sql
+USE logifleet_db;
+UPDATE users SET role = 'ADMIN' WHERE username = 'admin';
+```
+
+Log in again after this initial role change. Afterward, administrators can assign `USER`, `DISPATCHER`, or `ADMIN` roles through the dashboard or the admin-only API. Role changes are included in newly issued JWTs; existing tokens remain valid until they expire (up to 24 hours). Never expose role assignment through public registration.
 
 ### 3. Log in (if the user already exists)
 
@@ -156,14 +198,19 @@ Registration returns `409 Conflict` if that username already exists. In that cas
 
 ```json
 {
-  "username": "admin",
-  "password": "Admin@123"
+  "username": "dispatcher",
+  "password": "Dispatch@123"
 }
 ```
 
-Expected response: `200 OK`. Use the same Tests-tab token-saving script from registration.
+Use the provisioned account's username/password. Expected response: `200 OK`. Save the token as `token` for dispatcher/admin requests; keep `userToken` for user requests:
 
-### 4. Check that protected routes require authentication
+```javascript
+const body = pm.response.json();
+pm.environment.set("token", body.token);
+```
+
+### 4. Check authentication and role permissions
 
 Send a request without authorization:
 
@@ -171,13 +218,62 @@ Send a request without authorization:
 - URL: `{{baseUrl}}/vehicles`
 - Authorization: **No Auth**
 
-Expected response: `401 Unauthorized`. For the remaining requests, set **Authorization → Bearer Token** to `{{token}}`.
+Expected response: `401 Unauthorized`. For protected requests, set **Type** to `Bearer` in the Authorization tab and set the token field to `{{token}}`.
+
+For protected requests, set **Type** to `Bearer` in Postman's Authorization tab and use `{{token}}` or `{{userToken}}`. Users can see available vehicles, create trip requests, and view only their own trips. Dispatchers can review all trip requests and accept them, assigning the driver. Use an `ADMIN` token for role management and vehicle/maintenance write requests; a `DISPATCHER` cannot manage accounts or create/edit vehicles or maintenance orders.
+
+### Admin account-role management
+
+Sign in as an administrator and use the **Accounts** dashboard panel to change an account's role to `USER`, `DISPATCHER`, or `ADMIN`. The corresponding API is:
+
+| Method | URL | Purpose |
+|---|---|---|
+| `GET` | `{{baseUrl}}/auth/users` | List accounts without password data |
+| `PATCH` | `{{baseUrl}}/auth/users/{{userId}}/role` | Set a role using `{"role":"DISPATCHER"}`; get `userId` from the account list |
+| `DELETE` | `{{baseUrl}}/auth/users/{{userId}}` | Delete an account; trip history is retained |
+
+All account-management endpoints require an `ADMIN` Bearer token. The signed-in administrator cannot delete their own account. New accounts are always created as `USER`; public registration cannot grant elevated roles.
+
+### Customer trip booking and dispatcher acceptance
+
+1. As a user, send `GET {{baseUrl}}/vehicles?status=AVAILABLE` with `userToken`.
+2. Submit a trip request:
+
+   - Method: `POST`
+   - URL: `{{baseUrl}}/trips/request`
+   - Authorization: Bearer `{{userToken}}`
+   - Body: **raw → JSON**
+
+   ```json
+   {
+     "vehicleId": 1,
+     "origin": "Bengaluru",
+     "destination": "Chennai"
+   }
+   ```
+
+   The created trip has `tripStatus: "REQUESTED"` and an HTTP `201 Created` response; pending requests do not reserve the vehicle.
+3. As a dispatcher, send `GET {{baseUrl}}/trips` with `token` to review requests.
+4. Accept a request and assign its driver:
+
+   - Method: `PATCH`
+   - URL: `{{baseUrl}}/trips/{{tripId}}/accept`
+   - Authorization: Bearer `{{token}}`
+   - Body: **raw → JSON**
+
+   ```json
+   {
+     "driverId": "DRV-101"
+   }
+   ```
+
+   Acceptance rechecks vehicle availability and maintenance, changes the trip to `ASSIGNED`, and marks the vehicle `ON_TRIP`. Users can use `GET {{baseUrl}}/trips` with `userToken` to see only their own requests.
 
 ### 5. Create a vehicle
 
 - Method: `POST`
 - URL: `{{baseUrl}}/vehicles`
-- Authorization: Bearer Token `{{token}}`
+- Authorization: in the Authorization tab, set **Type** to `Bearer` and enter `{{token}}`.
 - Body: **raw → JSON**
 
 ```json
@@ -201,13 +297,13 @@ If the registration number is already present, use a different value or select a
 
 - Method: `POST`
 - URL: `{{baseUrl}}/maintenance`
-- Authorization: Bearer Token `{{token}}`
+- Authorization: in the Authorization tab, choose **Bearer Token** and enter `{{token}}`.
 - Body: **raw → JSON**
 
 ```json
   {
     "vehicleId": {{vehicleId}},
-    "issue": "Routine inspection",
+    "issue": "Routine inspection",/
     "status": "OPEN",
     "notes": "Created for the API demo"
   }
@@ -241,8 +337,8 @@ Expected response: `409 Conflict` because the vehicle has an open maintenance or
 
 - Method: `PATCH`
 - URL: `{{baseUrl}}/maintenance/{{maintenanceId}}/status?status=COMPLETED&notes=Inspection%20complete`
-- In Postman, paste the URL without Markdown backticks. For maintenance order `2`, use `http://localhost:8080/maintenance/2/status?status=COMPLETED&notes=Inspection%20complete`. Select **Body → none**; `status` and `notes` are query parameters.
-- Authorization: Bearer Token `{{token}}`
+- In Postman, paste the URL without Markdown backticks. Use `{{baseUrl}}/maintenance/{{maintenanceId}}/status?status=COMPLETED&notes=Inspection%20complete`. Select **Body → none**; `status` and `notes` are query parameters.
+- Authorization: in the Authorization tab, set **Type** to `Bearer` and enter `{{token}}`. This write request requires an `ADMIN` token.
 
 Expected response: `200 OK`, with the order status set to `COMPLETED`.
 
@@ -264,8 +360,8 @@ Start the trip:
 
 - Method: `PATCH`
 - URL: `{{baseUrl}}/trips/{{tripId}}/status?status=IN_PROGRESS`
-- In Postman, use the URL without Markdown backticks. For trip `4`, enter `http://localhost:8080/trips/4/status?status=IN_PROGRESS` exactly; set **Body → none**. The status is a query parameter, not a JSON body.
-- Authorization: Bearer Token `{{token}}`
+- In Postman, paste the URL without Markdown backticks: `{{baseUrl}}/trips/{{tripId}}/status?status=IN_PROGRESS`. Select **Body → none**; the status is a query parameter, not a JSON body.
+- Authorization: in the Authorization tab, choose **Bearer Token** and enter `{{token}}`.
 
 Expected response: `200 OK`, with status `IN_PROGRESS`.
 
@@ -273,7 +369,8 @@ Complete the trip by sending:
 
 - Method: `PATCH`
 - URL: `{{baseUrl}}/trips/{{tripId}}/status?status=COMPLETED`
-- Authorization: Bearer Token `{{token}}`
+- Authorization: select **Bearer Token** and enter `{{token}}`.
+- Body: **none**.
 
 Expected response: `200 OK`, with status `COMPLETED`; the vehicle returns to `AVAILABLE`.
 
@@ -294,10 +391,14 @@ All require the Bearer Token:
 
 | Route | Destination | Authentication |
 |---|---|---|
-| `/auth/**` | Auth Service | Registration/login are public |
-| `/vehicles/**` | Vehicle Service | JWT required |
-| `/maintenance/**` | Maintenance Service | JWT required |
-| `/trips/**` | Trip Service | JWT required |
+| `POST /auth/register`, `POST /auth/login` | Auth Service | Public |
+| `GET /auth/users`, `PATCH /auth/users/{id}/role`, `DELETE /auth/users/{id}` | Auth Service | `ADMIN` |
+| `GET /vehicles/**` | Vehicle Service | `ADMIN`/`DISPATCHER`; `USER` can view available vehicles only |
+| Vehicle create/update | Vehicle Service | `ADMIN` |
+| `GET /maintenance/**` | Maintenance Service | `ADMIN` or `DISPATCHER` |
+| Maintenance create/status update | Maintenance Service | `ADMIN` |
+| `POST /trips/request`, user `GET /trips/**` | Trip Service | `USER` (own requests only) |
+| `PATCH /trips/{id}/accept`, trip assignment/status | Trip Service | `ADMIN` or `DISPATCHER` |
 
 The Gateway rejects missing or invalid JWTs on protected routes with `401 Unauthorized`. Business services also validate JWTs directly.
 
@@ -305,11 +406,13 @@ The Gateway rejects missing or invalid JWTs on protected routes with `401 Unauth
 
 Database name: `logifleet_db`. The services create or update the `users`, `vehicle`, `trip`, and `maintenance` tables at startup. Vehicle, Trip, and Maintenance services may insert sample records when their tables are empty.
 
+Existing accounts with the legacy `CUSTOMER` role retain customer vehicle and trip permissions; administrators can change them to `USER` in the Accounts panel.
+
 The Trip table's lifecycle fields (`assigned_at`, `started_at`, and `completed_at`) are Java `LocalDateTime` values stored as MySQL date-time values. MySQL Workbench displays them in the format `YYYY-MM-DD HH:MM:SS.ffffff` (for example, `2026-09-13 11:39:51.099780`); the six digits after the decimal are fractional seconds. A `NULL` value means that lifecycle timestamp has not been set yet. The API serializes the same value as an ISO date-time string, typically with a `T` between date and time (for example, `2026-09-13T11:39:51.099780`).
 
 The Maintenance table uses `DATE` values for `opened_on` and `completed_on`, so MySQL Workbench displays them as `YYYY-MM-DD` (for example, `2026-09-08`). A `NULL` `completed_on` means the maintenance order has not been completed. The API represents these fields as ISO date strings in the same `YYYY-MM-DD` format.
 
-For local development, configure the same MySQL host, port, username, and password in each business service's `application.properties`. Never commit real passwords or production secrets.
+For local development, the four business services read the MySQL connection settings from `DB_URL`, `DB_USERNAME`, and `DB_PASSWORD` environment variables (the URL defaults to local MySQL on port `3306`). All five client services read the same signing key from `APP_JWT_SECRET`. The MySQL password and signing key must be set before starting the services. Never commit real passwords or production secrets.
 
 ## Verification checklist
 

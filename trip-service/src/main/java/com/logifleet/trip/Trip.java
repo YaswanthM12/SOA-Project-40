@@ -16,6 +16,7 @@ public class Trip {
     public String origin;
     public String destination;
     public String tripStatus;
+    public String requestedBy;
 
     public LocalDateTime assignedAt;
     public LocalDateTime startedAt;
